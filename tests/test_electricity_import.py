@@ -276,6 +276,19 @@ def test_one_failing_service_does_not_block_another_or_require_gas() -> None:
     assert all("bad" not in statistic_id for statistic_id in written)
 
 
+def _background_entry(**options: Any) -> Any:
+    """Config entry stub whose background tasks are normal asyncio tasks."""
+
+    def async_create_background_task(hass: Hass, target: Any, _name: str) -> Any:
+        return hass.async_create_task(target)
+
+    return types.SimpleNamespace(
+        entry_id="entry-1",
+        options=options,
+        async_create_background_task=async_create_background_task,
+    )
+
+
 def test_disabled_option_does_not_read_the_recorder() -> None:
     """Turning the option off leaves existing statistics and the recorder alone."""
     _use_recorder_stub()
@@ -289,10 +302,7 @@ def test_disabled_option_does_not_read_the_recorder() -> None:
             return lambda: None
 
     hass = Hass()
-    entry = types.SimpleNamespace(
-        entry_id="entry-1",
-        options={"import_electricity_statistics": False},
-    )
+    entry = _background_entry(import_electricity_statistics=False)
 
     async def _run() -> None:
         electricity_import.async_setup_electricity_statistics(hass, entry, Coordinator())
@@ -300,3 +310,119 @@ def test_disabled_option_does_not_read_the_recorder() -> None:
 
     asyncio.run(_run())
     assert RECORDER.queries == []
+
+
+def test_refresh_during_import_runs_one_follow_up() -> None:
+    """Two refreshes during an import add one follow-up, not two more tasks."""
+    _use_recorder_stub()
+    RECORDER.rows.clear()
+    RECORDER.metadata.clear()
+    RECORDER.fail_ids_containing = ""
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+    real_import = electricity_import.async_import_coordinator_data
+
+    async def _slow_import(hass: Hass, entry: Any, data: dict[str, Any] | None) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await release.wait()
+        await real_import(hass, entry, data)
+
+    class Coordinator:
+        def __init__(self) -> None:
+            self.data = _payload("power")
+            self.listener: Any = None
+
+        def async_add_listener(self, callback: Any) -> Any:
+            self.listener = callback
+            return lambda: None
+
+    tasks: list[Any] = []
+
+    def async_create_background_task(hass: Hass, target: Any, _name: str) -> Any:
+        task = hass.async_create_task(target)
+        tasks.append(task)
+        return task
+
+    entry = types.SimpleNamespace(
+        entry_id="entry-1",
+        options={},
+        async_create_background_task=async_create_background_task,
+    )
+
+    async def _run() -> None:
+        coordinator = Coordinator()
+        electricity_import.async_import_coordinator_data = _slow_import
+        try:
+            electricity_import.async_setup_electricity_statistics(
+                Hass(),
+                entry,
+                coordinator,
+            )
+            await started.wait()
+            coordinator.listener()
+            coordinator.listener()
+            release.set()
+            await asyncio.gather(*tasks)
+        finally:
+            electricity_import.async_import_coordinator_data = real_import
+
+    asyncio.run(_run())
+    assert calls == 2
+    assert len(tasks) == 1
+
+
+def test_unload_cancels_the_running_import() -> None:
+    """Unloading the entry cancels an import that has not finished."""
+    _use_recorder_stub()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    real_import = electricity_import.async_import_coordinator_data
+
+    async def _slow_import(hass: Hass, entry: Any, data: dict[str, Any] | None) -> None:
+        started.set()
+        await release.wait()
+        await real_import(hass, entry, data)
+
+    class Coordinator:
+        def __init__(self) -> None:
+            self.data = _payload("power")
+
+        def async_add_listener(self, _callback: Any) -> Any:
+            return lambda: None
+
+    tasks: list[Any] = []
+
+    def async_create_background_task(hass: Hass, target: Any, _name: str) -> Any:
+        task = hass.async_create_task(target)
+        tasks.append(task)
+        return task
+
+    entry = types.SimpleNamespace(
+        entry_id="entry-1",
+        options={},
+        async_create_background_task=async_create_background_task,
+    )
+
+    async def _run() -> None:
+        electricity_import.async_import_coordinator_data = _slow_import
+        try:
+            unload = electricity_import.async_setup_electricity_statistics(
+                Hass(),
+                entry,
+                Coordinator(),
+            )
+            await started.wait()
+            unload()
+            release.set()
+            await asyncio.sleep(0)
+        finally:
+            electricity_import.async_import_coordinator_data = real_import
+
+    asyncio.run(_run())
+    assert len(tasks) == 1
+    assert tasks[0].cancelled()

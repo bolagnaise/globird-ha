@@ -38,25 +38,52 @@ def async_setup_electricity_statistics(
     entry: ConfigEntry,
     coordinator: Any,
 ) -> Any:
-    """Subscribe to cached coordinator data and return an unsubscribe callback."""
-    lock = asyncio.Lock()
+    """Subscribe to cached coordinator data and return an unload callback.
 
-    async def _import() -> None:
+    The import runs as one config-entry background task, so a reload cancels
+    it. A refresh that arrives while it is running schedules one follow-up
+    instead of stacking another task.
+    """
+    import_task: asyncio.Task[None] | None = None
+    pending_follow_up = False
+
+    async def _import_once() -> None:
         if not electricity_statistics_enabled(getattr(entry, "options", None)):
             _LOGGER.debug("Electricity statistics import is disabled")
             return
-        async with lock:
-            try:
-                await async_import_coordinator_data(hass, entry, coordinator.data)
-            except Exception:  # noqa: BLE001 - keep sensor and gas updates alive.
-                _LOGGER.exception("Electricity statistics import failed")
+        try:
+            await async_import_coordinator_data(hass, entry, coordinator.data)
+        except Exception:  # noqa: BLE001 - keep sensor and gas updates alive.
+            _LOGGER.exception("Electricity statistics import failed")
+
+    async def _import_loop() -> None:
+        nonlocal pending_follow_up
+        while True:
+            pending_follow_up = False
+            await _import_once()
+            if not pending_follow_up:
+                return
 
     def _schedule(*_args: Any) -> None:
-        hass.async_create_task(_import())
+        nonlocal import_task, pending_follow_up
+        if import_task is not None and not import_task.done():
+            pending_follow_up = True
+            return
+        import_task = entry.async_create_background_task(
+            hass,
+            _import_loop(),
+            "globird_ha electricity statistics import",
+        )
 
-    unsubscribe = coordinator.async_add_listener(_schedule)
+    unsubscribe_listener = coordinator.async_add_listener(_schedule)
     _schedule()
-    return unsubscribe
+
+    def _unload() -> None:
+        unsubscribe_listener()
+        if import_task is not None:
+            import_task.cancel()
+
+    return _unload
 
 
 async def async_import_coordinator_data(

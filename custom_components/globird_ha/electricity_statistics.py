@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping
 import re
 
-DOMAIN = "globird_ha"
+from .const import DOMAIN
 
 STREAM_GRID = "grid_import"
 STREAM_GENERAL = "general_import"
