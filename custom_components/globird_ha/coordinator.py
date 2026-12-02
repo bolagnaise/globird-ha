@@ -385,7 +385,30 @@ class GloBirdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if isinstance(payload, dict):
                     usage_payloads.append(payload)
 
-            if usage_payloads:
+            if is_gas_service:
+                # Basic gas reads are grouped by source, unlike electricity
+                # interval rows. Keep those groups for the gas summary parser.
+                grouped_rows: dict[str, list[dict[str, Any]]] = {}
+                has_grouped_payload = False
+                for payload in usage_payloads:
+                    groups = payload.get("data")
+                    if payload.get("success") is False or not isinstance(groups, dict):
+                        continue
+                    has_grouped_payload = True
+                    for source, readings in groups.items():
+                        if not isinstance(readings, list):
+                            continue
+                        source_rows = grouped_rows.setdefault(source, [])
+                        for reading in readings:
+                            if isinstance(reading, dict) and reading not in source_rows:
+                                source_rows.append(reading)
+
+                cached_usage = cache.get("usage")
+                if has_grouped_payload:
+                    usage = {"data": grouped_rows, "message": None, "success": True}
+                elif isinstance(cached_usage, dict):
+                    usage = cached_usage
+            elif usage_payloads:
                 rows = [
                     row
                     for payload in usage_payloads

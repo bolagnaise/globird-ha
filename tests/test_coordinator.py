@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import sys
 import types
 from datetime import datetime, timedelta, timezone
@@ -199,7 +200,7 @@ def test_update_interval_ignores_gas_readiness(monkeypatch: Any) -> None:
 
 
 def test_gas_service_fetches_its_own_meter_and_forces_basic_endpoint() -> None:
-    """Mixed accounts must not reuse the primary electricity service's meter."""
+    """Keep grouped basic reads and do not reuse an electricity meter."""
 
     class FakeClient:
         def __init__(self) -> None:
@@ -217,13 +218,30 @@ def test_gas_service_fetches_its_own_meter_and_forces_basic_endpoint() -> None:
                         "serialNumber": "gas-meter",
                         "meterReadType": "BASIC",
                         "serialStatus": "Active",
-                    }
+                    },
+                    {
+                        "siteIdentifier": "MIRN-GAS",
+                        "serialNumber": "gas-second",
+                        "meterReadType": "BASIC",
+                        "serialStatus": "Active",
+                    },
                 ]
             }
 
         async def get_usage(self, **kwargs: Any) -> dict[str, Any]:
             self.usage_calls.append(kwargs)
-            return {"data": {}, "success": True}
+            fixture = Path(__file__).parent / "fixtures" / "globird_gas_responses.json"
+            payload = json.loads(fixture.read_text())["gas_reading_summary_payload"]
+            if kwargs["serial_number"] == "gas-second":
+                payload["data"]["Distributor Read/Self Read Data"].append(
+                    {
+                        "readIndex": 12.5,
+                        "readDate": "2026/07/14",
+                        "serial": "gas-second",
+                        "minQualityMethod": "A",
+                    }
+                )
+            return payload
 
         async def get_cost_detail(self, **_kwargs: Any) -> dict[str, Any]:
             return {"data": [], "success": True}
@@ -253,9 +271,22 @@ def test_gas_service_fetches_its_own_meter_and_forces_basic_endpoint() -> None:
     )
 
     assert instance.client.read_meter_ids == [11]
-    assert instance.client.usage_calls[0]["serial_number"] == "gas-meter"
-    assert instance.client.usage_calls[0]["is_smart"] is False
+    assert [call["serial_number"] for call in instance.client.usage_calls] == [
+        "gas-meter",
+        "gas-second",
+    ]
+    assert all(call["is_smart"] is False for call in instance.client.usage_calls)
     assert result["meter"]["serialNumber"] == "gas-meter"
+    summary = result["gas_reading_summary"]
+    assert summary["latest_reading"] == 12.5
+    assert summary["latest_reading_date"] == "2026-07-14"
+    assert summary["latest_reading_source"] == "Distributor Read/Self Read Data"
+    assert summary["latest_reading_serial"] == "gas-second"
+    assert summary["history_count"] == 4
+    assert {row["source"] for row in summary["history"]} == {
+        "Invoice Read Data",
+        "Distributor Read/Self Read Data",
+    }
 
 
 def test_power_service_combines_usage_from_all_usable_meters() -> None:
