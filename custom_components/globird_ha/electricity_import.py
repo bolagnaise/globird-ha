@@ -17,10 +17,13 @@ from homeassistant.util import dt as dt_util
 
 from .electricity_statistics import (
     BASELINE_LOOKBACK,
+    STREAM_GRID,
     STREAM_LABELS,
     ElectricityBuild,
     HourlyEnergy,
     build_hourly_consumption,
+    daily_graph_notification_id,
+    daily_usage_graph_yaml,
     electricity_statistics_enabled,
     iter_electricity_services,
     plan_statistic_update,
@@ -143,7 +146,7 @@ async def _async_publish_service(
             _mean_type_none(),
         )
         try:
-            wrote = await _async_publish_stream(hass, metadata, desired)
+            wrote, first_import = await _async_publish_stream(hass, metadata, desired)
         except Exception:  # noqa: BLE001 - leave the other streams and gas untouched.
             _LOGGER.exception(
                 "Electricity statistics import failed for %s",
@@ -158,6 +161,8 @@ async def _async_publish_service(
                 desired[0].start.isoformat(),
                 desired[-1].start.isoformat(),
             )
+            if first_import and stream == STREAM_GRID:
+                _notify_daily_usage_graph(hass, entry_id, service_id, statistic_id)
         else:
             _LOGGER.debug("Electricity statistics for %s are unchanged", stream)
 
@@ -166,7 +171,12 @@ async def _async_publish_stream(
     hass: HomeAssistant,
     metadata: dict[str, Any],
     desired: list[HourlyEnergy],
-) -> bool:
+) -> tuple[bool, bool]:
+    """Write one stream and say whether this was the first import.
+
+    ``first_import`` is true when the recorder had no prior or stored points
+    for this statistic, so a later refresh does not notify again.
+    """
     statistic_id = str(metadata["statistic_id"])
     window_start = desired[0].start
     window_end = desired[-1].start + timedelta(hours=1)
@@ -177,13 +187,14 @@ async def _async_publish_stream(
         window_start - BASELINE_LOOKBACK,
         window_start,
     )
+    first_import = not prior and not stored
     baseline = prior[-1][1] if prior else 0.0
     planned = plan_statistic_update(baseline, desired, stored)
     if planned is None:
-        return False
+        return False, first_import
     validate_external_statistic(metadata, planned)
     _write_statistics(hass, metadata, planned)
-    return True
+    return True, first_import
 
 
 async def _async_read_sums(
@@ -260,6 +271,29 @@ def _mean_type_none() -> Any:
     from homeassistant.components.recorder.models import StatisticMeanType
 
     return StatisticMeanType.NONE
+
+
+def _notify_daily_usage_graph(
+    hass: HomeAssistant,
+    entry_id: str,
+    service_id: str,
+    statistic_id: str,
+) -> None:
+    """Show a one-time persistent notification with paste-ready card YAML."""
+    from homeassistant.components import persistent_notification
+
+    yaml_text = daily_usage_graph_yaml(statistic_id)
+    message = (
+        "Open a dashboard, click Edit, then **+** (Add card), pick **Manual**, "
+        "and paste this YAML:\n\n"
+        f"```yaml\n{yaml_text}```"
+    )
+    persistent_notification.async_create(
+        hass,
+        message,
+        title="GloBird daily usage graph",
+        notification_id=daily_graph_notification_id(entry_id, service_id),
+    )
 
 
 __all__ = [

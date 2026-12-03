@@ -297,6 +297,95 @@ def test_autumn_fallback_has_25_unique_utc_hours_and_keeps_the_daily_sum() -> No
     assert abs(repeated[1].kwh - 2.0) < 1e-9
 
 
+def test_five_minute_day_is_summed_into_local_hours() -> None:
+    """A 288-interval day is accepted and rolled up to 24 hourly points."""
+    day = date(2026, 11, 1)
+    values = [0.0] * 288
+    for index in range(12):
+        values[index] = 0.1
+    for index in range(12, 24):
+        values[index] = 0.2
+    built = _build(
+        [_row(day, "E1", values, category="USAGE", charge_type="Peak Usage")]
+    )
+    points = built.streams[stats.STREAM_GRID]
+    by_hour = {point.start.astimezone(SYDNEY).hour: point.kwh for point in points}
+    assert built.skips == ()
+    assert len(points) == 24
+    assert abs(_kwh(points) - 3.6) < 1e-9
+    assert abs(by_hour[0] - 1.2) < 1e-9
+    assert abs(by_hour[1] - 2.4) < 1e-9
+    assert abs(by_hour[2] - 0.0) < 1e-9
+
+
+def test_fifteen_minute_day_is_summed_into_local_hours() -> None:
+    """A 96-interval day is accepted and rolled up to 24 hourly points."""
+    day = date(2026, 11, 1)
+    built = _build(
+        [_row(day, "E1", [1.0] * 96, category="USAGE", charge_type="Peak Usage")]
+    )
+    points = built.streams[stats.STREAM_GRID]
+    assert built.skips == ()
+    assert len(points) == 24
+    assert abs(_kwh(points) - 96.0) < 1e-9
+    assert all(abs(point.kwh - 4.0) < 1e-9 for point in points)
+
+
+def test_five_minute_spring_forward_has_23_unique_utc_hours_and_keeps_the_daily_sum() -> None:
+    """A 276-interval spring day omits the missing 02:00 hour."""
+    day = date(2026, 10, 4)
+    assert stats.interval_minutes_for(276, day, SYDNEY) == 5
+    built = _build(
+        [
+            _row(
+                day,
+                "E1",
+                [1.0] * 276,
+                category="USAGE",
+                charge_type="Peak Usage",
+            )
+        ]
+    )
+    points = built.streams[stats.STREAM_GRID]
+    local_hours = [point.start.astimezone(SYDNEY).hour for point in points]
+    assert built.skips == ()
+    assert len(points) == 23
+    assert len({point.start for point in points}) == 23
+    assert abs(_kwh(points) - 276.0) < 1e-9
+    assert 2 not in local_hours
+    assert 1 in local_hours and 3 in local_hours
+    by_hour = {point.start.astimezone(SYDNEY).hour: point.kwh for point in points}
+    assert abs(by_hour[1] - 12.0) < 1e-9
+    assert abs(by_hour[3] - 12.0) < 1e-9
+
+
+def test_five_minute_autumn_fallback_has_25_unique_utc_hours_and_keeps_the_daily_sum() -> None:
+    """A 300-interval autumn day stores the repeated 02:00 hour as two UTC hours."""
+    day = date(2026, 4, 5)
+    assert stats.interval_minutes_for(300, day, SYDNEY) == 5
+    built = _build(
+        [
+            _row(
+                day,
+                "E1",
+                [1.0] * 300,
+                category="USAGE",
+                charge_type="Peak Usage",
+            )
+        ]
+    )
+    points = built.streams[stats.STREAM_GRID]
+    repeated = [point for point in points if point.start.astimezone(SYDNEY).hour == 2]
+    assert built.skips == ()
+    assert len(points) == 25
+    assert len({point.start for point in points}) == 25
+    assert len(repeated) == 2
+    assert repeated[0].start != repeated[1].start
+    assert abs(_kwh(points) - 300.0) < 1e-9
+    assert abs(repeated[0].kwh - 12.0) < 1e-9
+    assert abs(repeated[1].kwh - 12.0) < 1e-9
+
+
 def test_duplicate_full_day_arrays_are_counted_once_and_conflicts_are_skipped() -> None:
     """Time-of-use rows repeat one register array. Disagreeing copies are not summed."""
     day = date(2026, 11, 1)
@@ -431,4 +520,23 @@ def test_service_walker_ignores_gas_and_keeps_multiple_electricity_services() ->
     )
     assert stats.statistic_name(stats.STREAM_CONTROLLED, service_count=2, service_index=1) == (
         "GloBird Controlled load (2)"
+    )
+
+
+def test_daily_usage_graph_yaml_includes_the_statistic_id() -> None:
+    """The card YAML is paste-ready and uses the real statistic id."""
+    statistic_id = "globird_ha:entry_1_service_power_grid_import"
+    assert stats.daily_usage_graph_yaml(statistic_id) == (
+        "type: statistics-graph\n"
+        "title: Daily grid import\n"
+        "chart_type: bar\n"
+        "period: day\n"
+        "days_to_show: 30\n"
+        "stat_types:\n"
+        "  - change\n"
+        "entities:\n"
+        f"  - {statistic_id}\n"
+    )
+    assert stats.daily_graph_notification_id("entry-1", "power") == (
+        "globird_ha_daily_usage_graph_entry_1_power"
     )

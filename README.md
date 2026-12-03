@@ -87,7 +87,7 @@ Recorder-safe daily summaries, the latest interval array, compact usage register
 
 For gas services, historical basic-meter readings are also imported into Home Assistant recorder long-term statistics so historical charts can be populated from existing portal read history. Meter replacements and corrected lower reads are handled without losing subsequent consumption.
 
-Electricity interval history is imported the same way, without extra portal requests. Each refresh turns the cached half-hour readings into hourly external statistics:
+Electricity interval history is imported the same way, without extra portal requests. Each refresh turns the cached interval readings (5, 15 or 30 minutes) into hourly external statistics:
 
 - **GloBird Grid import** is general import plus controlled load.
 - **GloBird General import** is the general register, usually E1.
@@ -98,6 +98,34 @@ Statistic IDs are scoped to the config entry and electricity service, with `glob
 In **Settings > Dashboards > Energy > Electricity grid**, add either the grid-import statistic or the separate general and controlled statistics. Adding the combined statistic together with its components counts the same electricity twice. The existing usage sensors are rolling portal totals, so they are not the Energy Dashboard source.
 
 The portal cache is about 31 days. A corrected day still inside that cache updates the affected hours and every later cumulative sum. A correction older than the cache is not visible and is left unchanged. The current local day is not imported. Importing can be turned off from the integration options; existing statistics are left in place.
+
+### Daily usage bar graph
+
+Meters that report every 5, 15 or 30 minutes are supported. The import stores hourly totals, which a statistics-graph card can roll up into daily bars.
+
+1. On the GloBird HA entry in **Settings > Devices & services**, open the ⚙️ cog and turn on **Import electricity statistics**.
+2. Restart or reload the integration if you have just copied an update, then wait for the log line `Imported grid_import electricity statistics`.
+3. The first successful grid import also creates a persistent notification titled **GloBird daily usage graph**. It contains paste-ready card YAML with your statistic ID already filled in.
+
+To add the card from that notification, or by hand:
+
+1. Open a dashboard, click **Edit**, then **+** (Add card).
+2. Scroll to the bottom of the card list and pick **Manual**.
+3. Paste the YAML from the notification. If you no longer have it, go to **Developer tools > Statistics**, search for `grid`, and copy the ID under **GloBird Grid import**. It starts with `globird_ha:` and ends in `_grid_import`. Then paste this card and replace `globird_ha:REPLACE_ME` with that ID:
+
+```yaml
+type: statistics-graph
+title: Daily grid import
+chart_type: bar
+period: day
+days_to_show: 30
+stat_types:
+  - change
+entities:
+  - globird_ha:REPLACE_ME
+```
+
+You can also add **GloBird Grid import** in **Settings > Dashboards > Energy > Electricity grid > Grid consumption**. Add only that combined statistic, not the separate general and controlled statistics at the same time, or the same electricity is counted twice.
 
 ## Updates and data freshness
 

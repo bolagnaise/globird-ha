@@ -1,8 +1,8 @@
 """Convert cached GloBird electricity intervals into hourly energy statistics.
 
-The portal keeps about 31 days of half-hour readings. This module turns those
-readings into hourly consumption for Home Assistant external statistics. It does
-not talk to the portal or the recorder.
+The portal keeps about 31 days of interval readings (5, 15 or 30 minutes).
+This module turns those readings into hourly consumption for Home Assistant
+external statistics. It does not talk to the portal or the recorder.
 
 A reading older than the cached window cannot be revised from here: once it
 scrolls out of the portal payload, later imports leave the stored hour as it
@@ -84,6 +84,28 @@ def statistic_name(stream: str, *, service_count: int, service_index: int) -> st
     if service_count > 1:
         return f"{label} ({service_index + 1})"
     return label
+
+
+def daily_graph_notification_id(entry_id: str, service_id: str) -> str:
+    """Return a stable persistent-notification id for one electricity service."""
+    entry = safe_statistic_suffix(entry_id, "entry")
+    service = safe_statistic_suffix(service_id, "service")
+    return f"{DOMAIN}_daily_usage_graph_{entry}_{service}"
+
+
+def daily_usage_graph_yaml(statistic_id: str) -> str:
+    """Return a statistics-graph card with ``statistic_id`` already filled in."""
+    return (
+        "type: statistics-graph\n"
+        "title: Daily grid import\n"
+        "chart_type: bar\n"
+        "period: day\n"
+        "days_to_show: 30\n"
+        "stat_types:\n"
+        "  - change\n"
+        "entities:\n"
+        f"  - {statistic_id}\n"
+    )
 
 
 def statistic_metadata(statistic_id: str, name: str, mean_type: Any) -> dict[str, Any]:
@@ -331,10 +353,10 @@ def _parse_register_days(
                 f"{day.isoformat()} {suffix}: time-of-use rows have different interval arrays"
             )
             continue
-        expected = expected_interval_count(day, tz)
-        if len(arrays[0]) != expected:
+        if interval_minutes_for(len(arrays[0]), day, tz) is None:
             skips.append(
-                f"{day.isoformat()} {suffix}: {len(arrays[0])} intervals for a {expected}-interval day"
+                f"{day.isoformat()} {suffix}: {len(arrays[0])} intervals for a "
+                f"{local_day_minutes(day, tz)}-minute day"
             )
             continue
         hours = _intervals_to_hours(day, arrays[0], tz)
@@ -348,6 +370,17 @@ def _parse_register_days(
             continue
         parsed[register_key] = _RegisterDay(role=role, hours=tuple(hours))
     return parsed, skips
+
+
+def local_day_minutes(day: date, tz: Any) -> int:
+    """Return the length of a local civil day in minutes, including DST."""
+    start = datetime(day.year, day.month, day.day, tzinfo=tz)
+    next_day = day + timedelta(days=1)
+    end = datetime(next_day.year, next_day.month, next_day.day, tzinfo=tz)
+    return int(
+        (end.astimezone(timezone.utc) - start.astimezone(timezone.utc)).total_seconds()
+        // 60
+    )
 
 
 def expected_interval_count(day: date, tz: Any) -> int:
@@ -365,41 +398,39 @@ def expected_interval_count(day: date, tz: Any) -> int:
     return -1
 
 
-def _local_half_hours(day: date, tz: Any) -> list[datetime]:
-    """Return civil half-hour starts in portal array order.
+ACCEPTED_INTERVAL_MINUTES = (5, 15, 30)
+
+
+def interval_minutes_for(count: int, day: date, tz: Any) -> int | None:
+    """Return 5, 15, or 30 when ``count`` fills the local civil day exactly."""
+    minutes = local_day_minutes(day, tz)
+    if count <= 0 or minutes % count:
+        return None
+    interval = minutes // count
+    if interval not in ACCEPTED_INTERVAL_MINUTES:
+        return None
+    return interval
+
+
+def _local_interval_starts(day: date, tz: Any, interval_minutes: int) -> list[datetime]:
+    """Return civil interval starts in portal array order.
 
     Spring-forward days omit the missing 02:00 hour. Autumn fallback days emit
     02:00 twice, first at the pre-transition offset and then at the
-    post-transition offset. Adding ``timedelta`` is not used: across the
-    spring gap it creates a wall time whose UTC instant collides with 03:00.
+    post-transition offset. The walk is in UTC so a wall-time timedelta cannot
+    collide the spring gap with 03:00.
     """
-    count = expected_interval_count(day, tz)
-
-    def at(hour: int, minute: int, fold: int = 0) -> datetime:
-        return datetime(day.year, day.month, day.day, hour, minute, tzinfo=tz, fold=fold)
-
+    start = datetime(day.year, day.month, day.day, tzinfo=tz)
+    next_day = day + timedelta(days=1)
+    end = datetime(next_day.year, next_day.month, next_day.day, tzinfo=tz)
     slots: list[datetime] = []
-    if count == 48:
-        for hour in range(24):
-            slots.append(at(hour, 0))
-            slots.append(at(hour, 30))
-        return slots
-    if count == 46:
-        for hour in range(24):
-            if hour == 2:
-                continue
-            slots.append(at(hour, 0))
-            slots.append(at(hour, 30))
-        return slots
-    if count == 50:
-        for hour in range(24):
-            if hour == 2:
-                slots.extend((at(2, 0, 0), at(2, 30, 0), at(2, 0, 1), at(2, 30, 1)))
-                continue
-            slots.append(at(hour, 0))
-            slots.append(at(hour, 30))
-        return slots
-    return []
+    current = start.astimezone(timezone.utc)
+    finish = end.astimezone(timezone.utc)
+    step = timedelta(minutes=interval_minutes)
+    while current < finish:
+        slots.append(current.astimezone(tz))
+        current += step
+    return slots
 
 
 def _intervals_to_hours(
@@ -407,7 +438,10 @@ def _intervals_to_hours(
     values: list[float],
     tz: Any,
 ) -> list[HourlyEnergy] | None:
-    slots = _local_half_hours(day, tz)
+    interval = interval_minutes_for(len(values), day, tz)
+    if interval is None:
+        return None
+    slots = _local_interval_starts(day, tz, interval)
     if len(slots) != len(values):
         return None
     totals: dict[datetime, float] = {}
@@ -417,14 +451,8 @@ def _intervals_to_hours(
         if utc_hour.minute or utc_hour.second or utc_hour.microsecond:
             return None
         totals[utc_hour] = totals.get(utc_hour, 0.0) + float(value)
-    distinct = len(totals)
-    if distinct not in {23, 24, 25}:
-        return None
-    if len(values) == 48 and distinct != 24:
-        return None
-    if len(values) == 46 and distinct != 23:
-        return None
-    if len(values) == 50 and distinct != 25:
+    expected_hours = local_day_minutes(day, tz) // 60
+    if expected_hours not in {23, 24, 25} or len(totals) != expected_hours:
         return None
     return [HourlyEnergy(start, kwh) for start, kwh in sorted(totals.items())]
 

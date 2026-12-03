@@ -37,6 +37,9 @@ components = types.ModuleType("homeassistant.components")
 recorder = types.ModuleType("homeassistant.components.recorder")
 recorder_models = types.ModuleType("homeassistant.components.recorder.models")
 recorder_statistics = types.ModuleType("homeassistant.components.recorder.statistics")
+persistent_notification = types.ModuleType(
+    "homeassistant.components.persistent_notification"
+)
 
 
 class StatisticMeanType:
@@ -119,8 +122,26 @@ def get_instance(_hass: Any) -> _RecorderInstance:
     return _RecorderInstance()
 
 
+class Notifications:
+    """Capture persistent_notification.async_create calls."""
+
+    def __init__(self) -> None:
+        self.creates: list[tuple[Any, ...]] = []
+
+    def async_create(
+        self,
+        hass: Any,
+        message: str,
+        title: str | None = None,
+        notification_id: str | None = None,
+    ) -> None:
+        self.creates.append((hass, message, title, notification_id))
+
+
 RECORDER = Recorder()
+NOTIFICATIONS = Notifications()
 recorder.get_instance = get_instance
+persistent_notification.async_create = NOTIFICATIONS.async_create
 dt.get_time_zone = lambda name: ZoneInfo(name)
 recorder_models.StatisticMeanType = StatisticMeanType
 recorder_models.StatisticData = StatisticData
@@ -134,6 +155,7 @@ homeassistant.core = core
 homeassistant.util = util
 homeassistant.components = components
 components.recorder = recorder
+components.persistent_notification = persistent_notification
 
 sys.modules["homeassistant"] = homeassistant
 sys.modules["homeassistant.config_entries"] = config_entries
@@ -144,6 +166,7 @@ sys.modules["homeassistant.components"] = components
 sys.modules["homeassistant.components.recorder"] = recorder
 sys.modules["homeassistant.components.recorder.models"] = recorder_models
 sys.modules["homeassistant.components.recorder.statistics"] = recorder_statistics
+sys.modules["homeassistant.components.persistent_notification"] = persistent_notification
 
 electricity_import = importlib.import_module(
     "custom_components.globird_ha.electricity_import"
@@ -178,6 +201,7 @@ def _use_recorder_stub() -> None:
     sys.modules["homeassistant.components.recorder"] = recorder
     sys.modules["homeassistant.components.recorder.models"] = recorder_models
     sys.modules["homeassistant.components.recorder.statistics"] = recorder_statistics
+    sys.modules["homeassistant.components.persistent_notification"] = persistent_notification
 
 
 def test_import_uses_2026_11_recorder_api_and_is_idempotent() -> None:
@@ -426,3 +450,44 @@ def test_unload_cancels_the_running_import() -> None:
     asyncio.run(_run())
     assert len(tasks) == 1
     assert tasks[0].cancelled()
+
+
+def test_first_grid_import_notifies_once_with_paste_ready_yaml() -> None:
+    """The first successful grid import posts card YAML; later refreshes do not."""
+    _use_recorder_stub()
+    RECORDER.rows.clear()
+    RECORDER.metadata.clear()
+    RECORDER.fail_ids_containing = ""
+    NOTIFICATIONS.creates.clear()
+    hass = Hass()
+    entry = types.SimpleNamespace(entry_id="entry-1", options={})
+
+    asyncio.run(
+        electricity_import.async_import_coordinator_data(hass, entry, _payload("power"))
+    )
+    assert len(NOTIFICATIONS.creates) == 1
+    notif_hass, message, title, notification_id = NOTIFICATIONS.creates[0]
+    assert notif_hass is hass
+    assert title == "GloBird daily usage graph"
+    grid_ids = [
+        metadata["statistic_id"]
+        for metadata in RECORDER.metadata
+        if metadata["name"] == "GloBird Grid import"
+    ]
+    assert grid_ids == ["globird_ha:entry_1_service_power_grid_import"]
+    statistic_id = grid_ids[0]
+    assert statistic_id in message
+    assert "type: statistics-graph" in message
+    assert "chart_type: bar" in message
+    assert "period: day" in message
+    assert "stat_types:" in message
+    assert "  - change" in message
+    assert "entities:" in message
+    assert f"  - {statistic_id}" in message
+    assert "pick **Manual**" in message
+    assert notification_id == "globird_ha_daily_usage_graph_entry_1_power"
+
+    asyncio.run(
+        electricity_import.async_import_coordinator_data(hass, entry, _payload("power"))
+    )
+    assert len(NOTIFICATIONS.creates) == 1
