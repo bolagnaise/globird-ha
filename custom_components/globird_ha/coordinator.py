@@ -48,6 +48,20 @@ def _is_expected_optional_fetch_failure(key: str, err: Exception) -> bool:
     return False
 
 
+def _merge_grouped_readings(
+    grouped_rows: dict[str, list[dict[str, Any]]],
+    groups: dict[str, Any],
+) -> None:
+    """Add grouped gas readings to grouped_rows and skip duplicates."""
+    for source, readings in groups.items():
+        if not isinstance(readings, list):
+            continue
+        source_rows = grouped_rows.setdefault(source, [])
+        for reading in readings:
+            if isinstance(reading, dict) and reading not in source_rows:
+                source_rows.append(reading)
+
+
 def _parse_daily_poll_start_time(value: Any) -> dt_time:
     """Return a configured local daily polling start time."""
     raw = str(value or DEFAULT_DAILY_POLL_START_TIME).strip()
@@ -354,6 +368,7 @@ class GloBirdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         usage = None
         if identifier and meters:
             usage_payloads: list[dict[str, Any]] = []
+            usage_fetch_failed = False
             for usage_meter in meters:
                 usage_serial = usage_meter.get("serialNumber")
                 if not usage_serial:
@@ -381,11 +396,45 @@ class GloBirdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         usage_serial,
                         err,
                     )
+                    usage_fetch_failed = True
                     continue
                 if isinstance(payload, dict):
                     usage_payloads.append(payload)
+                else:
+                    usage_fetch_failed = True
 
-            if usage_payloads:
+            if is_gas_service:
+                # Basic gas reads are grouped by source, unlike electricity
+                # interval rows. Keep those groups for the gas summary parser.
+                grouped_rows: dict[str, list[dict[str, Any]]] = {}
+                has_grouped_payload = False
+                for payload in usage_payloads:
+                    groups = payload.get("data")
+                    if payload.get("success") is False or not isinstance(groups, dict):
+                        usage_fetch_failed = True
+                        continue
+                    has_grouped_payload = True
+                    _merge_grouped_readings(grouped_rows, groups)
+
+                cached_usage = cache.get("usage")
+                if has_grouped_payload:
+                    # If a meter fails, keep its cached reads so the stored
+                    # history does not shrink.
+                    cached_groups = (
+                        cached_usage.get("data")
+                        if isinstance(cached_usage, dict)
+                        else None
+                    )
+                    if usage_fetch_failed and isinstance(cached_groups, dict):
+                        _merge_grouped_readings(grouped_rows, cached_groups)
+                    usage = {
+                        "data": grouped_rows,
+                        "message": None,
+                        "success": not usage_fetch_failed,
+                    }
+                elif isinstance(cached_usage, dict):
+                    usage = cached_usage
+            elif usage_payloads:
                 rows = [
                     row
                     for payload in usage_payloads

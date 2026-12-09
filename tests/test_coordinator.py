@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import sys
 import types
 from datetime import datetime, timedelta, timezone
@@ -199,7 +200,7 @@ def test_update_interval_ignores_gas_readiness(monkeypatch: Any) -> None:
 
 
 def test_gas_service_fetches_its_own_meter_and_forces_basic_endpoint() -> None:
-    """Mixed accounts must not reuse the primary electricity service's meter."""
+    """Keep grouped basic reads and do not reuse an electricity meter."""
 
     class FakeClient:
         def __init__(self) -> None:
@@ -217,13 +218,30 @@ def test_gas_service_fetches_its_own_meter_and_forces_basic_endpoint() -> None:
                         "serialNumber": "gas-meter",
                         "meterReadType": "BASIC",
                         "serialStatus": "Active",
-                    }
+                    },
+                    {
+                        "siteIdentifier": "MIRN-GAS",
+                        "serialNumber": "gas-second",
+                        "meterReadType": "BASIC",
+                        "serialStatus": "Active",
+                    },
                 ]
             }
 
         async def get_usage(self, **kwargs: Any) -> dict[str, Any]:
             self.usage_calls.append(kwargs)
-            return {"data": {}, "success": True}
+            fixture = Path(__file__).parent / "fixtures" / "globird_gas_responses.json"
+            payload = json.loads(fixture.read_text())["gas_reading_summary_payload"]
+            if kwargs["serial_number"] == "gas-second":
+                payload["data"]["Distributor Read/Self Read Data"].append(
+                    {
+                        "readIndex": 12.5,
+                        "readDate": "2026/07/14",
+                        "serial": "gas-second",
+                        "minQualityMethod": "A",
+                    }
+                )
+            return payload
 
         async def get_cost_detail(self, **_kwargs: Any) -> dict[str, Any]:
             return {"data": [], "success": True}
@@ -253,9 +271,234 @@ def test_gas_service_fetches_its_own_meter_and_forces_basic_endpoint() -> None:
     )
 
     assert instance.client.read_meter_ids == [11]
-    assert instance.client.usage_calls[0]["serial_number"] == "gas-meter"
-    assert instance.client.usage_calls[0]["is_smart"] is False
+    assert [call["serial_number"] for call in instance.client.usage_calls] == [
+        "gas-meter",
+        "gas-second",
+    ]
+    assert all(call["is_smart"] is False for call in instance.client.usage_calls)
     assert result["meter"]["serialNumber"] == "gas-meter"
+    summary = result["gas_reading_summary"]
+    assert summary["latest_reading"] == 12.5
+    assert summary["latest_reading_date"] == "2026-07-14"
+    assert summary["latest_reading_source"] == "Distributor Read/Self Read Data"
+    assert summary["latest_reading_serial"] == "gas-second"
+    assert summary["history_count"] == 4
+    assert {row["source"] for row in summary["history"]} == {
+        "Invoice Read Data",
+        "Distributor Read/Self Read Data",
+    }
+
+
+GAS_SERVICE = {
+    "accountServiceId": 11,
+    "siteIdentifier": "MIRN-GAS",
+    "serviceType": "Gas",
+}
+
+
+def _gas_reading(serial: str, read_date: str, read_index: float) -> dict[str, Any]:
+    return {
+        "readIndex": read_index,
+        "readDate": read_date,
+        "serial": serial,
+        "minQualityMethod": "A",
+    }
+
+
+def _fetch_gas_detail(
+    usage_by_serial: dict[str, Any],
+    cache: dict[str, Any],
+) -> dict[str, Any]:
+    """Fetch a gas service with one meter per serial in usage_by_serial.
+
+    If a value is an Exception, get_usage raises it.
+    """
+
+    class FakeClient:
+        async def get_read_meters(self, *, account_service_id: int) -> dict[str, Any]:
+            return {
+                "data": [
+                    {
+                        "siteIdentifier": "MIRN-GAS",
+                        "serialNumber": serial,
+                        "meterReadType": "BASIC",
+                        "serialStatus": "Active",
+                    }
+                    for serial in usage_by_serial
+                ]
+            }
+
+        async def get_usage(self, **kwargs: Any) -> Any:
+            result = usage_by_serial[kwargs["serial_number"]]
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        async def get_cost_detail(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"data": [], "success": True}
+
+    instance = object.__new__(coordinator.GloBirdCoordinator)
+    instance.client = FakeClient()
+    return asyncio.run(instance._fetch_service_detail(GAS_SERVICE, {}, None, cache))
+
+
+CACHED_GAS_USAGE = {
+    "data": {
+        "Distributor Read/Self Read Data": [
+            _gas_reading("gas-meter", "2026/06/29", 3043.0),
+            _gas_reading("gas-second", "2026/07/14", 3057.5),
+        ],
+        "Invoice Read Data": [
+            _gas_reading("gas-second", "2026/01/05", 2936.0),
+        ],
+    },
+    "message": None,
+    "success": True,
+}
+
+
+def test_gas_partial_meter_failure_keeps_cached_readings_of_failed_meter() -> None:
+    """One meter that raises must not truncate the stored gas history."""
+    fresh_reading = _gas_reading("gas-meter", "2026/07/20", 3060.0)
+    result = _fetch_gas_detail(
+        {
+            "gas-meter": {
+                "data": {
+                    "Distributor Read/Self Read Data": [
+                        _gas_reading("gas-meter", "2026/06/29", 3043.0),
+                        fresh_reading,
+                    ]
+                },
+                "success": True,
+            },
+            "gas-second": RuntimeError("portal timeout"),
+        },
+        {"usage": CACHED_GAS_USAGE},
+    )
+
+    usage = result["usage"]
+    assert usage["success"] is False
+    assert usage["data"] == {
+        "Distributor Read/Self Read Data": [
+            _gas_reading("gas-meter", "2026/06/29", 3043.0),
+            fresh_reading,
+            _gas_reading("gas-second", "2026/07/14", 3057.5),
+        ],
+        "Invoice Read Data": [_gas_reading("gas-second", "2026/01/05", 2936.0)],
+    }
+    summary = result["gas_reading_summary"]
+    assert summary["latest_reading"] == 3060.0
+    assert summary["history_count"] == 4
+
+
+def test_gas_partial_meter_failure_from_unsuccessful_response() -> None:
+    """A success False response counts as a failed meter."""
+    result = _fetch_gas_detail(
+        {
+            "gas-meter": {"data": {}, "success": True},
+            "gas-second": {"data": None, "message": "error", "success": False},
+        },
+        {"usage": CACHED_GAS_USAGE},
+    )
+
+    assert result["usage"]["success"] is False
+    assert result["usage"]["data"] == CACHED_GAS_USAGE["data"]
+    summary = result["gas_reading_summary"]
+    assert summary["latest_reading"] == 3057.5
+    assert summary["latest_reading_serial"] == "gas-second"
+    assert summary["history_count"] == 3
+
+
+def test_gas_all_meters_failing_uses_cached_usage() -> None:
+    """Fall back to the cached usage when no gas meter returns readings."""
+    result = _fetch_gas_detail(
+        {
+            "gas-meter": RuntimeError("portal timeout"),
+            "gas-second": {"data": None, "success": False},
+        },
+        {"usage": CACHED_GAS_USAGE},
+    )
+
+    assert result["usage"] is CACHED_GAS_USAGE
+    assert result["gas_reading_summary"]["latest_reading"] == 3057.5
+
+
+def test_gas_ignores_malformed_payloads() -> None:
+    """Non-dict data and non-list groups are skipped, and cached reads stay."""
+    fresh_reading = _gas_reading("gas-meter", "2026/07/20", 3060.0)
+    result = _fetch_gas_detail(
+        {
+            "gas-meter": {
+                "data": {
+                    "Distributor Read/Self Read Data": [fresh_reading, "bad-row"],
+                    "Invoice Read Data": None,
+                },
+                "success": True,
+            },
+            "gas-second": {"data": ["not", "grouped"], "success": True},
+        },
+        {"usage": CACHED_GAS_USAGE},
+    )
+
+    usage = result["usage"]
+    assert usage["success"] is False
+    assert usage["data"]["Distributor Read/Self Read Data"] == [
+        fresh_reading,
+        _gas_reading("gas-meter", "2026/06/29", 3043.0),
+        _gas_reading("gas-second", "2026/07/14", 3057.5),
+    ]
+    assert usage["data"]["Invoice Read Data"] == [
+        _gas_reading("gas-second", "2026/01/05", 2936.0)
+    ]
+    assert result["gas_reading_summary"]["history_count"] == 4
+
+
+def test_gas_non_dict_usage_payload_counts_as_failed_meter() -> None:
+    """A meter that returns no payload keeps its cached reads."""
+    result = _fetch_gas_detail(
+        {
+            "gas-meter": {"data": {}, "success": True},
+            "gas-second": None,
+        },
+        {"usage": CACHED_GAS_USAGE},
+    )
+
+    assert result["usage"]["success"] is False
+    assert result["usage"]["data"] == CACHED_GAS_USAGE["data"]
+
+
+def test_gas_partial_failure_without_cache_still_updates() -> None:
+    """With no cache, readings from the working meter are still used."""
+    fresh_reading = _gas_reading("gas-meter", "2026/07/20", 3060.0)
+    result = _fetch_gas_detail(
+        {
+            "gas-meter": {
+                "data": {"Distributor Read/Self Read Data": [fresh_reading]},
+                "success": True,
+            },
+            "gas-second": RuntimeError("portal timeout"),
+        },
+        {},
+    )
+
+    assert result["usage"] == {
+        "data": {"Distributor Read/Self Read Data": [fresh_reading]},
+        "message": None,
+        "success": False,
+    }
+    assert result["gas_reading_summary"]["latest_reading"] == 3060.0
+
+
+def test_gas_single_meter_with_empty_grouped_payload() -> None:
+    """An empty grouped payload is a valid response with no readings."""
+    result = _fetch_gas_detail(
+        {"gas-meter": {"data": {}, "success": True}},
+        {},
+    )
+
+    assert result["usage"] == {"data": {}, "message": None, "success": True}
+    assert result["gas_reading_summary"].get("history_count", 0) == 0
+    assert result["gas_reading_summary"].get("latest_reading") is None
 
 
 def test_power_service_combines_usage_from_all_usable_meters() -> None:
