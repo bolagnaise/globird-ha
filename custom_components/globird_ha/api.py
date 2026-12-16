@@ -473,6 +473,20 @@ def _is_export_register(row: dict[str, Any]) -> bool:
     )
 
 
+# Charge categories that re-list kWh already counted in the feed-in rows of
+# the same meter register (e.g. the ZEROHERO "Super Export top up" credit on
+# B1).  They are kept in ``registers`` but must not be added to export totals.
+EXPORT_CREDIT_OVERLAY_CATEGORIES = frozenset(
+    {"ADDON_FEED_IN", "CRITICAL_PEAK_DISCHARGE"}
+)
+
+
+def _is_export_credit_overlay(row: dict[str, Any]) -> bool:
+    """Return whether an export row is a credit overlay, not extra energy."""
+    category = str(row.get("chargeCategoryCode") or "").strip().upper()
+    return category in EXPORT_CREDIT_OVERLAY_CATEGORIES
+
+
 def _build_usage_register_summaries(
     rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -522,7 +536,11 @@ def build_usage_summary(
         }
 
     import_rows = [r for r in rows if not _is_export_register(r)]
-    export_rows = [r for r in rows if _is_export_register(r)]
+    export_rows = [
+        r
+        for r in rows
+        if _is_export_register(r) and not _is_export_credit_overlay(r)
+    ]
 
     import_summary = _build_register_summary(import_rows)
     export_summary = _build_register_summary(export_rows)
