@@ -619,6 +619,58 @@ def test_usage_summary_tracks_all_registers_and_b_exports() -> None:
     assert usage["registers"][3]["direction"] == "export"
 
 
+def test_usage_summary_excludes_export_credit_overlays_from_totals() -> None:
+    """ZEROHERO credit rows re-list B1 feed-in kWh; they must not be double counted."""
+    payload = {
+        "data": [
+            {
+                "readDate": "2026-12-15",
+                "usage": 0.125,
+                "suffix": "B1",
+                "chargeType": "Solar/Generation Feed in (11pm-4pm)",
+                "chargeCategoryCode": "SOLAR",
+                "usageArray": [0.1, 0.025],
+            },
+            {
+                "readDate": "2026-12-15",
+                "usage": 27.663,
+                "suffix": "B1",
+                "chargeType": "Solar/Generation Feed in (4pm-11pm)",
+                "chargeCategoryCode": "SOLAR",
+                "usageArray": [0.1, 0.025],
+            },
+            {
+                "readDate": "2026-12-15",
+                "usage": 15.049,
+                "suffix": "B1",
+                "chargeType": "Super Export top up",
+                "chargeCategoryCode": "ADDON_FEED_IN",
+                "usageArray": [0.1, 0.025],
+            },
+            {
+                "readDate": "2026-12-15",
+                "usage": 0.001,
+                "suffix": "B1",
+                "chargeType": "Critical Peak - Export",
+                "chargeCategoryCode": "CRITICAL_PEAK_DISCHARGE",
+                "usageArray": [0.1, 0.025],
+            },
+        ],
+        "message": None,
+        "success": True,
+    }
+
+    usage = build_usage_summary(payload)
+
+    assert usage["latest_day_export"] == 27.788
+    assert usage["total_export"] == 27.788
+    # Overlay registers stay visible for credit tracking.
+    keys = {register["key"]: register for register in usage["registers"]}
+    assert keys["B1-Super Export top up"]["latest_day_usage"] == 15.049
+    assert keys["B1-Super Export top up"]["direction"] == "export"
+    assert keys["B1-Critical Peak - Export"]["latest_day_usage"] == 0.001
+
+
 def test_usage_summary_keeps_solar_soak_import_register_out_of_export() -> None:
     """Solar-named shoulder rates are import usage, not feed-in energy."""
     payload = {
@@ -941,6 +993,7 @@ def load_tests(
         test_cost_summary_net_daily_is_sum_not_last_row,
         test_cost_summary_ignores_supply_only_partial_latest_day,
         test_usage_summary_tracks_all_registers_and_b_exports,
+        test_usage_summary_excludes_export_credit_overlays_from_totals,
         test_cost_summary_exposes_new_category_totals,
         test_cost_summary_projects_current_month_cost,
         test_sensor_attributes_are_recorder_safe_summaries,
